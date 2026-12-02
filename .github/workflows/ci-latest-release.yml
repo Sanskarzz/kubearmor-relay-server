@@ -1,4 +1,4 @@
-name: Build and publish KubeArmor Relay Image
+name: Fork validation - actual version-tag creation
 
 on:
   push:
@@ -25,6 +25,10 @@ on:
 permissions:
   contents: read
 
+env:
+  TEST_IMAGE: sanskardevops/kubearmor-relay-server
+  EXPECTED_TAG: v-cnapp33972-tag-validation-20261202
+
 concurrency:
   group: relay-image-${{ github.ref }}
   cancel-in-progress: false
@@ -50,6 +54,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
+      - name: Confirm actual version-tag creation event
+        run: |
+          test "$GITHUB_EVENT_NAME" = create
+          test "$GITHUB_REF" = "refs/tags/$EXPECTED_TAG"
+          jq -e --arg tag "$EXPECTED_TAG" '.ref_type == "tag" and .ref == $tag' "$GITHUB_EVENT_PATH"
+          echo "Confirmed real create event for $GITHUB_REF" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -78,7 +89,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     env:
-      PUBLISH: ${{ github.repository == 'kubearmor/kubearmor-relay-server' && (github.event_name == 'push' || github.event_name == 'create') }}
+      PUBLISH: ${{ github.repository == 'Sanskarzz/kubearmor-relay-server' && github.event_name == 'create' && github.event.ref_type == 'tag' && github.event.ref == 'v-cnapp33972-tag-validation-20261202' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -114,7 +125,7 @@ jobs:
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
+          username: sanskardevops
           password: ${{ secrets.DOCKER_AUTHTOK }}
 
       - name: Get image tag
@@ -140,7 +151,7 @@ jobs:
           platforms: linux/amd64,linux/arm64/v8
           push: ${{ env.PUBLISH == 'true' }}
           outputs: ${{ env.PUBLISH != 'true' && format('type=oci,dest={0}/relay-image.tar', runner.temp) || '' }}
-          tags: kubearmor/kubearmor-relay-server:${{ steps.tag.outputs.tag }}
+          tags: ${{ env.TEST_IMAGE }}:${{ steps.tag.outputs.tag }}
           build-args: |
             BUILDKIT_MULTI_PLATFORM=1
             VERSION=${{ steps.tag.outputs.tag }}
@@ -151,7 +162,7 @@ jobs:
   sign-image:
     name: Sign published image
     needs: push-docker-img
-    if: github.repository == 'kubearmor/kubearmor-relay-server' && (github.event_name == 'push' || github.event_name == 'create')
+    if: github.repository == 'Sanskarzz/kubearmor-relay-server' && github.event_name == 'create' && github.event.ref_type == 'tag' && github.event.ref == 'v-cnapp33972-tag-validation-20261202'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -161,7 +172,7 @@ jobs:
       - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
+          username: sanskardevops
           password: ${{ secrets.DOCKER_AUTHTOK }}
 
       - name: Install Cosign
@@ -171,50 +182,40 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ needs.push-docker-img.outputs.digest }}
         run: |
-          cosign sign -r "kubearmor/kubearmor-relay-server@$IMAGE_DIGEST" --yes
+          cosign sign -r "$TEST_IMAGE@$IMAGE_DIGEST" --yes
 
-  push-stable-version:
-    name: Create kubearmor-relay stable release
-    needs: sign-image
-    if: github.ref != 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v3
+      - name: Verify published version tag, manifest and signature
+        env:
+          IMAGE_DIGEST: ${{ needs.push-docker-img.outputs.digest }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = create
+          jq -e --arg tag "$EXPECTED_TAG" '.ref_type == "tag" and .ref == $tag' "$GITHUB_EVENT_PATH"
+          docker buildx imagetools inspect --raw "$TEST_IMAGE@$IMAGE_DIGEST" > manifest.json
+          docker buildx imagetools inspect --raw "$TEST_IMAGE:$EXPECTED_TAG" > tag-manifest.json
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' manifest.json
+          python3 - <<'CHECK'
+          import json
+          from pathlib import Path
+          assert json.loads(Path("manifest.json").read_text()) == json.loads(Path("tag-manifest.json").read_text())
+          print("Version tag resolves to the published multi-platform manifest")
+          CHECK
+          docker pull --platform linux/amd64 "$TEST_IMAGE@$IMAGE_DIGEST"
+          test "$(docker image inspect "$TEST_IMAGE@$IMAGE_DIGEST" --format '{{index .Config.Labels "version"}}')" = "$EXPECTED_TAG"
+          cosign verify "$TEST_IMAGE@$IMAGE_DIGEST" \
+            --certificate-identity "https://github.com/Sanskarzz/kubearmor-relay-server/.github/workflows/ci-latest-release.yml@refs/tags/$EXPECTED_TAG" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            > signatures.json
+          cat signatures.json
+          echo "Tag create event published and verified $TEST_IMAGE:$EXPECTED_TAG@$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain tag-release verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          ref: main
-
-      - name: Install regctl
-        run: |
-          curl -L https://github.com/regclient/regclient/releases/latest/download/regctl-linux-amd64 >regctl
-          chmod 755 regctl
-          mv regctl /usr/local/bin
-
-      - name: Check install
-        run: regctl version
-
-      - name: Get tag
-        id: match
-        run: |
-          value=`cat STABLE-RELEASE`
-          if [ ${{ github.ref }} == "refs/heads/$value" ]; then
-            echo "tag=true" >> $GITHUB_OUTPUT
-          else
-            echo "tag=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Login to Docker Hub
-        if: steps.match.outputs.tag == 'true'
-        uses: docker/login-action@v2
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_AUTHTOK }}
-
-      - name: Generate the stable version of kubearmor-relay in Docker Hub
-        if: steps.match.outputs.tag == 'true'
-        run: |
-          STABLE_VERSION=`cat STABLE-RELEASE`
-          regctl image copy kubearmor/kubearmor-relay-server:$STABLE_VERSION kubearmor/kubearmor-relay-server:stable --digest-tags
-          
+          name: tag-release-manifest-and-signature
+          path: |
+            manifest.json
+            tag-manifest.json
+            signatures.json
+          if-no-files-found: warn
+          retention-days: 30
