@@ -1,0 +1,67 @@
+name: Fork validation - pinned cosign installer
+
+on:
+  push:
+    branches: [CNAPP-33972-cosign-validation]
+    paths:
+      - .github/workflows/ci-cosign-pin-validation.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sign-and-verify:
+    name: Install pinned cosign and verify recursive signing
+    if: github.repository == 'Sanskarzz/kubearmor-relay-server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TEST_IMAGE: sanskardevops/kubearmor-relay-server
+      IMAGE_DIGEST: sha256:a597346cc021297aa540c182aea43345409e0be8c3cc13eb73b1e5b4e89b4501
+      CERT_IDENTITY: https://github.com/Sanskarzz/kubearmor-relay-server/.github/workflows/ci-cosign-pin-validation.yml@refs/heads/CNAPP-33972-cosign-validation
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: sanskardevops
+          password: ${{ secrets.DOCKER_AUTHTOK }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify installation and inspect test manifest
+        run: |
+          cosign version
+          docker buildx imagetools inspect --raw "$TEST_IMAGE@$IMAGE_DIGEST" > manifest.json
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' manifest.json
+
+      - name: Sign the existing test image recursively
+        run: |
+          cosign sign -r "$TEST_IMAGE@$IMAGE_DIGEST" --yes
+
+      - name: Verify signatures on the index and both architectures
+        run: |
+          mkdir -p evidence
+          cp manifest.json evidence/
+          printf '%s\n' "$IMAGE_DIGEST" > digests.txt
+          jq -r '.manifests[] | select(.platform.os == "linux") | .digest' manifest.json >> digests.txt
+          while IFS= read -r digest; do
+            cosign verify "$TEST_IMAGE@$digest" \
+              --certificate-identity "$CERT_IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              > "evidence/verification-${digest#sha256:}.json"
+            echo "Verified $TEST_IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
+          done < digests.txt
+          test "$(wc -l < digests.txt)" -eq 3
+
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinned-cosign-signature-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
